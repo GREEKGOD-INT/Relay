@@ -69,3 +69,20 @@ A client calls the tool with a `tools/call` request:
 
 Valid dates return sample events. Invalid dates, such as `2026-02-30`, return
 an error result.
+
+### Tasks and persistence (Week 3)
+
+Relay now has three tools: `get_schedule`, `create_task` and `get_next_actions`.
+Tasks are stored in a SQLite file at `mcp-server/data/relay.db` (created
+automatically, not committed to Git). Every `create_task` call is recorded in
+the `ActionLog` table as `confirmed` or `failed`.
+
+Try the task functions without an MCP client:
+
+```bash
+cd mcp-server
+node demo.js create "Prepare slides" 2026-12-08 high
+node demo.js next
+```
+
+Requires Node 24 or newer, which includes the built-in `node:sqlite` module.
