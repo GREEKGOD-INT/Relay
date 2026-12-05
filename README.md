@@ -47,3 +47,25 @@ Week 1: server health endpoint and minimal React page.
 
 **Success looks like**
 A stranger can clone the repo, follow the README, and run a demo where Relay plans, asks for confirmation, acts through tools, and reports failures honestly.
+
+## MCP server (Week 2)
+
+The `mcp-server` folder holds Relay's first tool, `get_schedule(date)`, which
+returns sample calendar events for a date in `YYYY-MM-DD` format.
+
+```bash
+cd mcp-server
+npm install
+npm test     # runs the direct tool tests
+npm start    # starts the MCP server on stdio and waits for a client
+```
+
+A client calls the tool with a `tools/call` request:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call",
+ "params":{"name":"get_schedule","arguments":{"date":"2026-12-07"}}}
+```
+
+Valid dates return sample events. Invalid dates, such as `2026-02-30`, return
+an error result.

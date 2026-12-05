@@ -9,12 +9,11 @@
   - [x] README setup outline
   - [x] MVP scope
   - [x] Task board (this file)
-
-## In progress
 - [ ] Week 2: First MCP tool (get_schedule)
-
-## To do
+## In progress
 - [ ] Week 3: SQLite persistence, create_task, get_next_actions
+## To do
+
 - [ ] Week 4: Connect the AI model to the tools
 - [ ] Week 5: Multi-step planning, confirmation, safety limits
 - [ ] Week 6: Interface and follow-up context
