@@ -86,3 +86,26 @@ node demo.js next
 ```
 
 Requires Node 24 or newer, which includes the built-in `node:sqlite` module.
+
+### AI connection (Week 4)
+
+The server's `/chat` route sends a request to Gemini, which can call the three
+MCP tools. The response contains the model's reply and an action trace that
+separates what the model proposed from what each tool confirmed. Temporary
+Gemini errors (503 and 429) are retried twice before the error is reported.
+
+Setup: create `server/.env` (never commit it) with:
+
+```
+GEMINI_API_KEY=your-key
+GEMINI_MODEL=gemini-3.6-flash
+```
+
+Try it without the browser:
+
+```bash
+cd server
+npm install
+npm test
+node chat-demo.js "What is on my schedule for 2026-12-07?"
+```

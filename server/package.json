@@ -4,9 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test"
   },
   "dependencies": {
+    "@google/genai": "^3.7.0",
+    "@modelcontextprotocol/client": "^2.4.0",
     "cors": "^2.8.5",
     "express": "^4.19.2"
   }
