@@ -98,7 +98,7 @@ Setup: create `server/.env` (never commit it) with:
 
 ```
 GEMINI_API_KEY=your-key
-GEMINI_MODEL=gemini-3.6-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
 Try it without the browser:
@@ -109,3 +109,21 @@ npm install
 npm test
 node chat-demo.js "What is on my schedule for 2026-12-07?"
 ```
+
+### Safety and confirmation (Week 5)
+
+Relay reads freely but never writes without approval. `get_schedule` and
+`get_next_actions` run immediately. Anything else, such as `create_task`, pauses
+and shows a plan first. Nothing is saved until you approve it.
+
+- Terminal: `node chat-demo.js "..."` asks `Approve? (y/n)` before saving.
+- HTTP: `POST /chat` may return a `plan` with a `planId`. Send
+  `POST /chat/confirm` with `{ "planId": "...", "approved": true }` to run it,
+  or `false` to reject it.
+- Missing details (such as a task title) make Relay ask, not guess.
+- Each Gemini call has a 45 second limit and each tool call 10 seconds. A tool
+  that times out is reported as "outcome unknown", never as a success.
+- Final replies always note failed, timed-out or rejected actions.
+
+Known limits: pending plans are kept in memory and lost on restart, and a plan
+is approved or rejected as a whole.

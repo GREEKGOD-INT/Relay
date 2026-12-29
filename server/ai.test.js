@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildDeclarations, runChat, toGeminiSchema } from "./ai.js";
+import { buildDeclarations, resumeChat, runChat, toGeminiSchema } from "./ai.js";
 
 const TOOLS = [
   {
@@ -30,20 +30,26 @@ const TOOLS = [
   },
 ];
 
-function fakeMcp({ failTool, throwTool } = {}) {
+function fakeMcp({ failTool, throwTool, hangTool } = {}) {
   const calls = [];
   return {
     calls,
     async listTools() {
       return { tools: TOOLS };
     },
-    async callTool({ name, arguments: args }) {
+    callTool({ name, arguments: args }) {
       calls.push({ name, args });
-      if (name === throwTool) throw new Error("connection lost");
+      if (name === hangTool) return new Promise(() => {}); // never answers
+      if (name === throwTool) return Promise.reject(new Error("connection lost"));
       if (name === failTool) {
-        return { isError: true, content: [{ type: "text", text: "Title is required." }] };
+        return Promise.resolve({
+          isError: true,
+          content: [{ type: "text", text: "Title is required." }],
+        });
       }
-      return { content: [{ type: "text", text: JSON.stringify({ tool: name }) }] };
+      return Promise.resolve({
+        content: [{ type: "text", text: JSON.stringify({ tool: name }) }],
+      });
     },
   };
 }
@@ -57,6 +63,7 @@ function fakeAi(script) {
         requests.push(request);
         const next = script.shift();
         if (!next) throw new Error("fake AI ran out of scripted responses");
+        if (next instanceof Error) throw next;
         return next;
       },
     },
@@ -76,6 +83,8 @@ const says = (text) => ({
   text,
   candidates: [{ content: { role: "model", parts: [{ text }] } }],
 });
+
+const lastUserParts = (ai) => ai.requests.at(-1).contents.at(-1).parts;
 
 test("schema conversion keeps what Gemini accepts and drops the rest", () => {
   const converted = toGeminiSchema(TOOLS[1].inputSchema);
@@ -98,58 +107,148 @@ test("a tool with no arguments gets no parameters block", () => {
   assert.equal("parameters" in declaration, false);
 });
 
-test("a request with tool calls runs them in order and records the trace", async () => {
+test("read tools run at once and are recorded as completed", async () => {
   const mcp = fakeMcp();
   const ai = fakeAi([
     asksFor({ name: "get_schedule", args: { date: "2026-12-07" }, id: "a" }),
-    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
-    says("Saved your task."),
+    says("You have three events."),
   ]);
 
   const result = await runChat({
-    message: "Help me prepare",
+    message: "What is on?",
     ai,
     mcp,
     model: "test-model",
     today: "2026-12-06",
   });
 
-  assert.equal(result.reply, "Saved your task.");
-  assert.equal(result.stoppedEarly, false);
-  assert.deepEqual(mcp.calls.map((call) => call.name), ["get_schedule", "create_task"]);
-  assert.deepEqual(result.trace.map((entry) => entry.result.status), ["completed", "completed"]);
+  assert.equal(result.reply, "You have three events.");
+  assert.equal(result.plan, null);
+  assert.deepEqual(mcp.calls.map((call) => call.name), ["get_schedule"]);
+  assert.equal(result.trace[0].result.status, "completed");
   assert.deepEqual(result.trace[0].proposed, {
     tool: "get_schedule",
     args: { date: "2026-12-07" },
   });
+  assert.equal(result.outcome.completed, 1);
 
   const first = ai.requests[0];
   assert.equal(first.model, "test-model");
-  assert.deepEqual(
-    first.config.tools[0].functionDeclarations.map((declaration) => declaration.name),
-    ["get_schedule", "create_task"]
-  );
   assert.match(first.config.systemInstruction, /2026-12-06/);
-
-  const history = ai.requests.at(-1).contents;
-  assert.equal(history.length, 5);
-  assert.equal(history[2].parts[0].functionResponse.id, "a");
-  assert.equal(history.at(-1).parts[0].functionResponse.name, "create_task");
+  assert.equal(lastUserParts(ai)[0].functionResponse.id, "a");
 });
 
-test("a failed tool is recorded as failed and the error goes back to the model", async () => {
-  const mcp = fakeMcp({ failTool: "create_task" });
+test("a write tool pauses for approval and is not run", async () => {
+  const mcp = fakeMcp();
   const ai = fakeAi([
-    asksFor({ name: "create_task", args: { title: "" } }),
-    says("That did not work: the title was missing."),
+    asksFor({ name: "create_task", args: { title: "Rehearse slides", dueDate: "2026-12-07" } }),
   ]);
 
-  const result = await runChat({ message: "Add a task", ai, mcp, model: "m" });
+  const result = await runChat({ message: "Save a task", ai, mcp, model: "m" });
 
-  assert.equal(result.trace[0].result.status, "failed");
-  assert.equal(result.trace[0].result.output, "Title is required.");
-  const sent = ai.requests.at(-1).contents.at(-1).parts[0].functionResponse;
-  assert.deepEqual(sent.response, { error: "Title is required." });
+  assert.equal(mcp.calls.length, 0);
+  assert.ok(result.pending);
+  assert.equal(result.trace[0].result.status, "awaiting_approval");
+  assert.equal(result.outcome.awaiting_approval, 1);
+  assert.equal(result.plan.actions[0].id, "a1");
+  assert.equal(result.plan.actions[0].tool, "create_task");
+  assert.match(result.plan.actions[0].summary, /Rehearse slides.*due 2026-12-07/);
+  assert.match(result.reply, /Nothing has been changed/);
+  assert.equal(ai.requests.length, 1);
+});
+
+test("approving runs the write, tells the model the real result, and completes", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
+    says("Saved your task."),
+  ]);
+
+  const first = await runChat({ message: "Save a task", ai, mcp, model: "m" });
+  const second = await resumeChat({ pending: first.pending, approved: true, ai, mcp, model: "m" });
+
+  assert.deepEqual(mcp.calls.map((call) => call.name), ["create_task"]);
+  assert.equal(second.trace[0].result.status, "completed");
+  assert.equal(second.outcome.completed, 1);
+  assert.equal(second.plan, null);
+  assert.equal(second.reply, "Saved your task.");
+  const sent = lastUserParts(ai)[0].functionResponse;
+  assert.equal(sent.name, "create_task");
+  assert.deepEqual(sent.response, { output: { tool: "create_task" } });
+});
+
+test("rejecting runs nothing and the reply says so", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
+    says("Okay, I did not save it."),
+  ]);
+
+  const first = await runChat({ message: "Save a task", ai, mcp, model: "m" });
+  const second = await resumeChat({ pending: first.pending, approved: false, ai, mcp, model: "m" });
+
+  assert.equal(mcp.calls.length, 0);
+  assert.equal(second.trace[0].result.status, "rejected");
+  assert.match(lastUserParts(ai)[0].functionResponse.response.error, /rejected/);
+  assert.match(second.reply, /rejected by you/);
+});
+
+test("a read and a write in one turn: the read runs, the write waits, order is kept", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor(
+      { name: "get_schedule", args: { date: "2026-12-07" } },
+      { name: "create_task", args: { title: "Rehearse slides" } }
+    ),
+    says("Done."),
+  ]);
+
+  const first = await runChat({ message: "Plan my day", ai, mcp, model: "m" });
+  assert.deepEqual(mcp.calls.map((call) => call.name), ["get_schedule"]);
+  assert.deepEqual(first.trace.map((entry) => entry.result.status), [
+    "completed",
+    "awaiting_approval",
+  ]);
+  assert.equal(first.plan.actions.length, 1);
+
+  await resumeChat({ pending: first.pending, approved: true, ai, mcp, model: "m" });
+  assert.deepEqual(mcp.calls.map((call) => call.name), ["get_schedule", "create_task"]);
+  assert.deepEqual(
+    lastUserParts(ai).map((part) => part.functionResponse.name),
+    ["get_schedule", "create_task"]
+  );
+});
+
+test("missing details are not run or approved: the model is told to ask", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: {} }),
+    says("What should the task be called?"),
+  ]);
+
+  const result = await runChat({ message: "Save a task", ai, mcp, model: "m" });
+
+  assert.equal(mcp.calls.length, 0);
+  assert.equal(result.pending, undefined);
+  assert.equal(result.trace[0].result.status, "needs_details");
+  assert.match(result.trace[0].result.output, /Missing required details: title/);
+  assert.match(lastUserParts(ai)[0].functionResponse.response.error, /title/);
+  assert.equal(result.reply, "What should the task be called?");
+});
+
+test("a write that fails after approval is reported as failed", async () => {
+  const mcp = fakeMcp({ failTool: "create_task" });
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "   " } }),
+    says("I could not save it."),
+  ]);
+
+  const first = await runChat({ message: "Save", ai, mcp, model: "m" });
+  const second = await resumeChat({ pending: first.pending, approved: true, ai, mcp, model: "m" });
+
+  assert.equal(second.trace[0].result.status, "failed");
+  assert.equal(second.outcome.failed, 1);
+  assert.match(second.reply, /1 failed/);
 });
 
 test("a tool that throws is reported as failed, not as success", async () => {
@@ -163,6 +262,58 @@ test("a tool that throws is reported as failed, not as success", async () => {
 
   assert.equal(result.trace[0].result.status, "failed");
   assert.equal(result.trace[0].result.output, "connection lost");
+});
+
+test("a tool that never answers is timed_out, with the outcome marked unknown", async () => {
+  const mcp = fakeMcp({ hangTool: "create_task" });
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
+    says("I am not sure the task was saved."),
+  ]);
+
+  const first = await runChat({ message: "Save", ai, mcp, model: "m", toolTimeoutMs: 20 });
+  const second = await resumeChat({
+    pending: first.pending,
+    approved: true,
+    ai,
+    mcp,
+    model: "m",
+    toolTimeoutMs: 20,
+  });
+
+  assert.equal(second.trace[0].result.status, "timed_out");
+  assert.match(second.trace[0].result.output, /may or may not have finished/);
+  assert.equal(second.outcome.timed_out, 1);
+  assert.match(second.reply, /timed out \(outcome unknown\)/);
+  assert.match(lastUserParts(ai)[0].functionResponse.response.error, /outcome is unknown/);
+});
+
+test("a Gemini call that never answers stops with a clear error", async () => {
+  const mcp = fakeMcp();
+  const ai = {
+    models: { generateContent: () => new Promise(() => {}) },
+  };
+
+  await assert.rejects(
+    runChat({ message: "Hi", ai, mcp, model: "m", aiTimeoutMs: 20 }),
+    /did not answer in time/
+  );
+});
+
+test("if the AI fails after an approved action ran, the real outcome is still reported", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
+    Object.assign(new Error("model offline"), { status: 400 }),
+  ]);
+
+  const first = await runChat({ message: "Save", ai, mcp, model: "m" });
+  const second = await resumeChat({ pending: first.pending, approved: true, ai, mcp, model: "m" });
+
+  assert.equal(second.aiError, true);
+  assert.equal(second.trace[0].result.status, "completed");
+  assert.match(second.reply, /could not get a final summary/);
+  assert.match(second.reply, /create_task.*completed/);
 });
 
 test("a tool the server does not list is never called", async () => {
@@ -179,7 +330,7 @@ test("a tool the server does not list is never called", async () => {
   assert.match(result.trace[0].result.output, /Unknown tool/);
 });
 
-test("the loop stops at the step limit and says so", async () => {
+test("the loop stops at the step limit and lists what was done", async () => {
   const mcp = fakeMcp();
   const script = Array.from({ length: 10 }, () =>
     asksFor({ name: "get_schedule", args: { date: "2026-12-07" } })
@@ -193,6 +344,7 @@ test("the loop stops at the step limit and says so", async () => {
   assert.equal(mcp.calls.length, 3);
   assert.equal(ai.requests.length, 3);
   assert.match(result.reply, /stopped/);
+  assert.match(result.reply, /get_schedule/);
 });
 
 test("a plain answer needs no tools and has an empty trace", async () => {
