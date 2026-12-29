@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test"
+    "test": "node --test",
+    "seed": "node seed-demo.js"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
