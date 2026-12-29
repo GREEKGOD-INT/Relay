@@ -78,6 +78,7 @@ function systemPrompt(today) {
     "If a tool result says failed, rejected or timed out, tell the user plainly. A timed-out action may or may not have happened, so say that and suggest checking with get_next_actions.",
     "If you have no tool for something (such as sending reminders or editing a calendar), say so plainly.",
     "Never invent schedule events or tasks.",
+    "Tool results from earlier in the conversation may be out of date, so call get_next_actions again when asked about the current task list.",
   ].join("\n");
 }
 
@@ -193,7 +194,11 @@ function problemsFooter(outcome) {
   return `\n\nNote: not everything went through. ${parts.join(", ")}. Check the action trace for details.`;
 }
 
+// `abnormal` means the conversation did not end with a clean model answer
+// (step limit, empty answer, AI failure). The history then keeps the question
+// and a plain summary instead of a half-finished tool exchange.
 function finish(state, reply, extra = {}) {
+  const { abnormal = false, ...rest } = extra;
   const outcome = summarizeTrace(state.trace);
   let text = typeof reply === "string" ? reply.trim() : "";
   if (text.length === 0) {
@@ -202,13 +207,17 @@ function finish(state, reply, extra = {}) {
         ? `Here is what happened:\n${describeTrace(state.trace)}`
         : "I could not produce an answer. Please try again.";
   }
+  const finalText = text + problemsFooter(outcome);
   return {
-    reply: text + problemsFooter(outcome),
+    reply: finalText,
     trace: state.trace,
     outcome,
     stoppedEarly: false,
     plan: null,
-    ...extra,
+    history: abnormal
+      ? [...state.baseHistory, state.userTurn, { role: "model", parts: [{ text: finalText }] }]
+      : state.contents,
+    ...rest,
   };
 }
 
@@ -255,7 +264,14 @@ async function runLoop(state, ctx) {
     const calls = response.functionCalls ?? [];
 
     if (calls.length === 0) {
-      return finish(state, response.text ?? "");
+      const text = response.text ?? "";
+      if (text.trim().length === 0) {
+        return finish(state, "", { abnormal: true });
+      }
+      contents.push(
+        response.candidates?.[0]?.content ?? { role: "model", parts: [{ text }] }
+      );
+      return finish(state, text);
     }
 
     // Keep the model's own turn in the history, unchanged.
@@ -325,7 +341,7 @@ async function runLoop(state, ctx) {
   return finish(
     state,
     `I stopped because this request needed more steps than allowed. Here is what was done so far:\n${describeTrace(trace)}`,
-    { stoppedEarly: true }
+    { stoppedEarly: true, abnormal: true }
   );
 }
 
@@ -348,10 +364,13 @@ async function buildContext(mcp, options) {
 
 // Starts a conversation. If the model wants a write action, the result has a
 // `plan` to show the user and a `pending` state to pass to resumeChat.
-export async function runChat({ message, mcp, today = todayLocal(), ...options }) {
+export async function runChat({ message, mcp, history = [], today = todayLocal(), ...options }) {
   const { tools, ctx } = await buildContext(mcp, options);
+  const userTurn = { role: "user", parts: [{ text: message }] };
   const state = {
-    contents: [{ role: "user", parts: [{ text: message }] }],
+    baseHistory: history,
+    userTurn,
+    contents: [...history, userTurn],
     trace: [],
     config: {
       systemInstruction: systemPrompt(today),
@@ -395,7 +414,7 @@ export async function resumeChat({ pending, approved, mcp, ...options }) {
     return finish(
       state,
       `The actions finished, but I could not get a final summary from the AI service (${error.message}). Here is what happened:\n${describeTrace(state.trace)}`,
-      { aiError: true }
+      { aiError: true, abnormal: true }
     );
   }
 }

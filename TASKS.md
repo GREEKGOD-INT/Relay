@@ -13,9 +13,8 @@
 - [x] Week 3: SQLite persistence, create_task, get_next_actions
 - [x] Week 4: Connect the AI model to the tools
 - [x] Week 5: Multi-step planning, confirmation, safety limits
+- [x] Week 6: Interface and follow-up context
 ## In progress
-- [ ] Week 6: Interface and follow-up context
-## To do
-
 - [ ] Week 7: Testing, deployment, documentation
+## To do
 - [ ] Week 8: Final polish and demo

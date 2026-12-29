@@ -84,7 +84,14 @@ const says = (text) => ({
   candidates: [{ content: { role: "model", parts: [{ text }] } }],
 });
 
-const lastUserParts = (ai) => ai.requests.at(-1).contents.at(-1).parts;
+// The request's contents array keeps growing after the call (the fake keeps a
+// reference), so look for the last turn that carries tool results.
+const lastUserParts = (ai) =>
+  ai.requests
+    .at(-1)
+    .contents.findLast(
+      (turn) => turn.role === "user" && turn.parts.some((part) => part.functionResponse)
+    ).parts;
 
 test("schema conversion keeps what Gemini accepts and drops the rest", () => {
   const converted = toGeminiSchema(TOOLS[1].inputSchema);
@@ -421,4 +428,85 @@ test("an error that is not temporary is not retried", async () => {
     /API key not valid/
   );
   assert.equal(attempts, 1);
+});
+
+test("earlier turns are sent to the model and the final answer joins the history", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([says("First answer."), says("Second answer.")]);
+
+  const first = await runChat({ message: "One", ai, mcp, model: "m" });
+  assert.deepEqual(first.history.map((turn) => turn.role), ["user", "model"]);
+
+  const second = await runChat({ message: "Two", history: first.history, ai, mcp, model: "m" });
+  const sent = ai.requests[1].contents;
+  assert.deepEqual(sent.slice(0, 3).map((turn) => turn.role), ["user", "model", "user"]);
+  assert.equal(sent[0].parts[0].text, "One");
+  assert.equal(sent[2].parts[0].text, "Two");
+  assert.deepEqual(second.history.map((turn) => turn.role), ["user", "model", "user", "model"]);
+  assert.equal(first.history.length, 2); // the earlier history was not changed
+});
+
+test("after an approved action the history holds the whole tool exchange", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
+    says("Saved your task."),
+  ]);
+
+  const first = await runChat({ message: "Save a task", ai, mcp, model: "m" });
+  assert.equal("history" in first, false); // nothing to keep until the plan is answered
+
+  const second = await resumeChat({ pending: first.pending, approved: true, ai, mcp, model: "m" });
+  assert.deepEqual(second.history.map((turn) => turn.role), ["user", "model", "user", "model"]);
+  assert.ok(second.history[1].parts[0].functionCall);
+  assert.ok(second.history[2].parts[0].functionResponse);
+});
+
+test("hitting the step limit keeps a plain summary in the history", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi(
+    Array.from({ length: 5 }, () =>
+      asksFor({ name: "get_schedule", args: { date: "2026-12-07" } })
+    )
+  );
+
+  const result = await runChat({ message: "Loop", ai, mcp, model: "m", maxSteps: 2 });
+
+  assert.equal(result.stoppedEarly, true);
+  assert.deepEqual(result.history.map((turn) => turn.role), ["user", "model"]);
+  assert.match(result.history[1].parts[0].text, /stopped/);
+});
+
+test("an AI failure after an approved action keeps a plain summary in the history", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([
+    asksFor({ name: "create_task", args: { title: "Rehearse slides" } }),
+    Object.assign(new Error("model offline"), { status: 400 }),
+  ]);
+
+  const first = await runChat({ message: "Save", ai, mcp, model: "m" });
+  const second = await resumeChat({ pending: first.pending, approved: true, ai, mcp, model: "m" });
+
+  assert.equal(second.aiError, true);
+  assert.deepEqual(second.history.map((turn) => turn.role), ["user", "model"]);
+  assert.match(second.history[1].parts[0].text, /could not get a final summary/);
+});
+
+test("an empty model answer gets a fallback message and a clean history", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([says("")]);
+
+  const result = await runChat({ message: "Hi", ai, mcp, model: "m" });
+
+  assert.equal(result.reply, "I could not produce an answer. Please try again.");
+  assert.deepEqual(result.history.map((turn) => turn.role), ["user", "model"]);
+});
+
+test("the model is told earlier tool results may be out of date", async () => {
+  const mcp = fakeMcp();
+  const ai = fakeAi([says("Hello.")]);
+
+  await runChat({ message: "Hi", ai, mcp, model: "m" });
+
+  assert.match(ai.requests[0].config.systemInstruction, /out of date/);
 });

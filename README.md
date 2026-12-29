@@ -127,3 +127,18 @@ and shows a plan first. Nothing is saved until you approve it.
 
 Known limits: pending plans are kept in memory and lost on restart, and a plan
 is approved or rejected as a whole.
+
+### Chat interface (Week 6)
+
+Start the server (`cd server`, `npm start`) and the page (`cd client`,
+`npm run dev`), then open http://localhost:5173.
+
+- Chat bubbles, a loading state, and an expandable action trace under each
+  answer showing what the model proposed and what each tool returned.
+- Plan cards with Approve and Reject buttons. Nothing is saved until you approve.
+- A saved-tasks panel (from `GET /tasks`) that refreshes after every answer.
+- Conversation memory: follow-up questions work within a conversation. Memory
+  is kept in the server's RAM and is lost when the server restarts.
+- Optional voice input (Speak button) in Chrome and Edge. Spoken words go into
+  the text box for you to check; nothing is sent until you press Send.
+  Browsers send the audio to their own speech service.

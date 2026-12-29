@@ -5,6 +5,8 @@ import { GoogleGenAI } from "@google/genai";
 import { MODEL, getApiKey } from "./config.js";
 import { runChat, resumeChat } from "./ai.js";
 import { createPlanStore } from "./plans.js";
+import { createConversationStore } from "./conversations.js";
+import { fetchTasks } from "./tasksApi.js";
 import { getMcp, closeMcp } from "./mcpClient.js";
 
 const app = express();
@@ -29,18 +31,24 @@ function getAi() {
 }
 
 const plans = createPlanStore();
+const conversations = createConversationStore();
 
-// Sends the result to the client. The paused conversation stays on the server;
-// the client only gets a planId to approve or reject it.
-function toResponse(result) {
-  const { pending, ...rest } = result;
-  if (!pending) return rest;
-  return { ...rest, plan: { planId: plans.add(pending), ...rest.plan } };
+// Saves the conversation after a turn and builds what the client receives.
+// The paused conversation stays on the server; the client only gets ids.
+function finishTurn(result, conversationId, previousHistory) {
+  const { pending, history, ...rest } = result;
+  if (pending) {
+    const planId = plans.add({ pending, conversationId });
+    conversations.set(conversationId, { history: previousHistory, planId });
+    return { conversationId, ...rest, plan: { planId, ...rest.plan } };
+  }
+  conversations.set(conversationId, { history, planId: null });
+  return { conversationId, ...rest };
 }
 
 async function handle(res, work) {
   try {
-    res.json(toResponse(await work()));
+    res.json(await work());
   } catch (error) {
     console.error("Chat failed:", error);
     await closeMcp().catch(() => {}); // reconnect fresh on the next request
@@ -48,6 +56,19 @@ async function handle(res, work) {
   }
 }
 
+// The saved tasks, for the task list in the page.
+app.get("/tasks", async (req, res) => {
+  try {
+    const tasks = await fetchTasks(await getMcp());
+    res.json({ count: tasks.length, tasks });
+  } catch (error) {
+    console.error("Loading tasks failed:", error);
+    await closeMcp().catch(() => {});
+    res.status(502).json({ error: `Could not load tasks: ${error.message}` });
+  }
+});
+
+// Send conversationId from the previous answer to continue a conversation.
 app.post("/chat", async (req, res) => {
   const message = req.body?.message;
   if (typeof message !== "string" || message.trim().length === 0 || message.length > 2000) {
@@ -55,14 +76,26 @@ app.post("/chat", async (req, res) => {
       .status(400)
       .json({ error: "message must be a string of 1 to 2000 characters." });
   }
-  await handle(res, async () =>
-    runChat({
+
+  const supplied = typeof req.body?.conversationId === "string" ? req.body.conversationId : null;
+  let conversationId = supplied;
+  let entry = supplied ? conversations.get(supplied) : null;
+  if (!entry) {
+    conversationId = conversations.create();
+    entry = { history: [], planId: null };
+  }
+  if (entry.planId) plans.take(entry.planId); // a new message cancels a plan still waiting
+
+  await handle(res, async () => {
+    const result = await runChat({
       message: message.trim(),
+      history: entry.history,
       ai: getAi(),
       mcp: await getMcp(),
       model: MODEL,
-    })
-  );
+    });
+    return finishTurn(result, conversationId, entry.history);
+  });
 });
 
 // Approve or reject a plan that /chat returned.
@@ -73,15 +106,23 @@ app.post("/chat/confirm", async (req, res) => {
       .status(400)
       .json({ error: "planId must be a string and approved must be true or false." });
   }
-  const pending = plans.take(planId);
-  if (!pending) {
+  const held = plans.take(planId);
+  if (!held) {
     return res.status(404).json({
       error: "That plan was not found. It may have expired or already been answered. Ask again.",
     });
   }
-  await handle(res, async () =>
-    resumeChat({ pending, approved, ai: getAi(), mcp: await getMcp(), model: MODEL })
-  );
+  await handle(res, async () => {
+    const result = await resumeChat({
+      pending: held.pending,
+      approved,
+      ai: getAi(),
+      mcp: await getMcp(),
+      model: MODEL,
+    });
+    const entry = conversations.get(held.conversationId);
+    return finishTurn(result, held.conversationId, entry?.history ?? []);
+  });
 });
 
 app.listen(PORT, () => {
