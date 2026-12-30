@@ -8,7 +8,7 @@ try {
 }
 
 // Override with GEMINI_MODEL in .env if Google renames or retires this model.
-export const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+export const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 
 export function getApiKey() {
   const key = process.env.GEMINI_API_KEY;
